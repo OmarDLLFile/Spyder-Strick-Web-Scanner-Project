@@ -225,6 +225,7 @@ class Finding:
             "confidence": self.confidence,
             "scanner": self.scanner or "",
             "auth_state": self.auth_state,
+            "source": (self.context or {}).get("source", ""),
             "timestamp": self.timestamp,
         }
 
@@ -258,7 +259,8 @@ def _merge_group(group: list[Finding]) -> Finding:
     for finding in group:
         for occ in finding.all_occurrences():
             marker = (occ.get("url", ""), occ.get("method", ""), occ.get("param", ""),
-                      occ.get("payload", ""), occ.get("evidence", ""))
+                      occ.get("payload", ""), occ.get("evidence", ""),
+                      occ.get("auth_state", ""), occ.get("source", ""))
             if marker in seen_occurrences:
                 continue
             seen_occurrences.add(marker)

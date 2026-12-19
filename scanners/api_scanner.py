@@ -356,6 +356,77 @@ class APIScanner:
                     return dbms
         return None
 
+
+    @staticmethod
+    def _content_type(resp):
+        headers = getattr(resp, "headers", None) or {}
+        try:
+            return (headers.get("Content-Type") or headers.get("content-type") or "").lower()
+        except AttributeError:
+            return ""
+
+    def _xss_finding(self, resp, payload, url, method, param, stored=False):
+        """Reflected/stored XSS with HTML-context analysis (phase 4).
+
+        Unescaped verbatim reflection in a text/html response is strong.
+        Reflection inside a JSON string is only potential: without browser
+        execution DOM XSS is not proven, and we do not overclaim it.
+        Escaped/stripped reflection (&lt;script&gt;) is silent.
+        """
+        if not resp or payload not in (resp.text or ""):
+            return None
+        ctype = self._content_type(resp)
+        kind = "Stored" if stored else "Reflected"
+        if "text/html" in ctype:
+            f = Finding(type="Cross-Site Scripting", title=f"{kind} Cross-Site Scripting",
+                        url=url, method=method,
+                        param=param, payload=payload,
+                        evidence=f"Marker payload reflected unescaped in a text/html "
+                                 f"response (HTTP {resp.status_code}); the markup "
+                                 "context would execute in a browser.",
+                        severity="high" if stored else "medium",
+                        confidence="strong", auth_state=self.auth_state,
+                        remediation="Context-encode all user input on output; set a strict CSP.",
+                        scanner="api")
+        elif "json" in ctype:
+            f = Finding(type="Cross-Site Scripting", title=f"{kind} Cross-Site Scripting",
+                        url=url, method=method,
+                        param=param, payload=payload,
+                        evidence=f"Marker payload reflected inside a JSON response "
+                                 f"(HTTP {resp.status_code}). JSON reflection alone "
+                                 "does not prove DOM XSS without browser execution; "
+                                 "verify how the client renders this field.",
+                        severity="low", confidence="potential",
+                        auth_state=self.auth_state,
+                        remediation="Encode on render in the client (avoid innerHTML "
+                                    "with API data); set a strict CSP.",
+                        scanner="api")
+        else:
+            return None
+        enrich(f)
+        return f
+
+    def _nosql_differential(self, baseline_resp, operator_resp, repeat_resp):
+        """(is_finding, confidence) for NoSQL operator probes: the operator
+        response must reproducibly return materially more than baseline.
+        Clear record-count growth = strong; size-only growth = potential."""
+        if not (baseline_resp and operator_resp and repeat_resp):
+            return False, ""
+        if not (baseline_resp.status_code == operator_resp.status_code
+                == repeat_resp.status_code == 200):
+            return False, ""
+        base_len = len(baseline_resp.text or "")
+        op_len = len(operator_resp.text or "")
+        if op_len <= base_len + 200:
+            return False, ""
+        if abs(len(repeat_resp.text or "") - op_len) > max(200, op_len // 10):
+            return False, ""  # not reproducible: dynamic noise
+        base_records = _record_count(_json_of(baseline_resp))
+        op_records = _record_count(_json_of(operator_resp))
+        if op_records >= base_records + 5 or (base_records == 0 and op_records >= 3):
+            return True, "strong"
+        return True, "potential"
+
     def _test_injection(self, url, params):
         parsed = urlparse(url)
         names = list(dict.fromkeys(
@@ -379,14 +450,9 @@ class APIScanner:
         marker = XSS_MARKER_PREFIX + secrets.token_hex(4)
         payload = f"<script>{marker}</script>"
         resp = self.requester.get(self._param_url(url, param, payload))
-        if resp and payload in (resp.text or ""):
-            f = Finding(type="Cross-Site Scripting", url=url, method="GET", param=param,
-                        payload=payload,
-                        evidence=f"Marker payload reflected verbatim in response (HTTP {resp.status_code}).",
-                        severity="medium", confidence="strong", auth_state=self.auth_state,
-                        remediation="Context-encode all user input on output; set a strict CSP.",
-                        scanner="api")
-            enrich(f); out.append(f)
+        f = self._xss_finding(resp, payload, url, "GET", param)
+        if f:
+            out.append(f)
 
         # SQLi error-based: DB error that the baseline does not produce.
         for payload in ("'", "' OR '1'='1"):
@@ -421,23 +487,31 @@ class APIScanner:
                                 scanner="api")
                     enrich(f); out.append(f)
 
-        # NoSQL operator: param[$ne]= must return materially more than a
-        # nonsense baseline value to count, and only as potential.
+        # NoSQL operator bracket params ($ne/$gt): reproducible material
+        # differential vs nonsense baseline required; record-count growth
+        # upgrades to strong, size-only stays potential.
         parsed = urlparse(url)
-        pairs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != param]
-        pairs.append((f"{param}[$ne]", "spyderbaseline"))
-        nosql_url = urlunparse(parsed._replace(query=urlencode(pairs)))
-        resp = self.requester.get(nosql_url)
-        if (resp and baseline and resp.status_code == 200 and baseline.status_code == 200
-                and len(resp.text or "") > len(base_text) + 200):
-            f = Finding(type="NoSQL Injection", url=url, method="GET", param=param,
-                        payload=f"{param}[$ne]=spyderbaseline",
-                        evidence=f"Operator query returned {len(resp.text)} bytes vs baseline "
-                                 f"{len(base_text)} bytes; manual verification required.",
-                        severity="high", confidence="potential", auth_state=self.auth_state,
-                        remediation="Use typed/parameterised queries; never pass raw user input as a query object.",
-                        scanner="api")
-            enrich(f); out.append(f)
+        for operator in ("$ne", "$gt"):
+            pairs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != param]
+            pairs.append((f"{param}[{operator}]", "spyderbaseline"))
+            nosql_url = urlunparse(parsed._replace(query=urlencode(pairs)))
+            resp = self.requester.get(nosql_url)
+            repeat = self.requester.get(nosql_url)
+            hit, confidence = self._nosql_differential(baseline, resp, repeat)
+            if hit:
+                f = Finding(type="NoSQL Injection", url=url, method="GET", param=param,
+                            payload=f"{param}[{operator}]=spyderbaseline",
+                            evidence=f"Operator query reproducibly returned "
+                                     f"{len(resp.text)} bytes / "
+                                     f"{_record_count(_json_of(resp))} record(s) vs baseline "
+                                     f"{len(base_text)} bytes / "
+                                     f"{_record_count(_json_of(baseline))} record(s).",
+                            severity="high", confidence=confidence,
+                            auth_state=self.auth_state,
+                            remediation="Use typed/parameterised queries; never pass raw user input as a query object.",
+                            scanner="api")
+                enrich(f); out.append(f)
+                break
         return out
 
     # -- POST / JSON injection probes -----------------------------------------
@@ -476,9 +550,12 @@ class APIScanner:
         search_like = any(m in path for m in ("search", "query", "filter", "lookup"))
         if login_like:
             return self._test_login_injection(url)
+        findings = []
+        if any(m in path for m in ("feedback", "comment", "review", "message")):
+            findings.extend(self._test_stored_xss(url))
         if search_like or params:
-            return self._test_json_search_injection(url, params)
-        return []
+            findings.extend(self._test_json_search_injection(url, params))
+        return findings
 
     def _test_login_injection(self, url):
         out = []
@@ -534,7 +611,75 @@ class APIScanner:
                             scanner="api")
                 enrich(f); out.append(f)
                 break
+        if not out:
+            out.extend(self._test_login_nosql(url, base_tokens))
         return out
+
+
+
+    def _test_login_nosql(self, url, base_tokens):
+        """Operator-object login bypass: email/password as {$ne: null} etc.
+        Critical/confirmed only when a token field is returned that the
+        wrong-credential baseline did not produce. Token never recorded."""
+        if base_tokens:
+            return []
+        probes = [
+            {"email": {"$ne": None}, "password": {"$ne": None}},
+            {"email": {"$gt": ""}, "password": {"$gt": ""}},
+            {"username": {"$ne": None}, "password": {"$ne": None}},
+        ]
+        for body in probes:
+            resp = self._post_anonymous(url, body)
+            if not resp or resp.status_code != 200:
+                continue
+            try:
+                data = resp.json()
+            except Exception:
+                continue
+            tokens = self._auth_token_fields(data)
+            if tokens:
+                field = next(iter(body))
+                f = Finding(type="NoSQL Injection", url=url, method="POST",
+                            param=field,
+                            payload=f"{field}={{'$ne': null}} operator object",
+                            evidence="Login with NoSQL operator objects returned an "
+                                     f"authentication object (HTTP 200, token field(s): "
+                                     f"{', '.join(tokens)}); wrong-credential baseline "
+                                     "returned no token. Token value not recorded.",
+                            severity="critical", confidence="confirmed",
+                            auth_state="anonymous",
+                            remediation="Validate credential field types (strings only); "
+                                        "never pass raw user objects into queries.",
+                            scanner="api")
+                enrich(f); f.severity = "critical"
+                return [f]
+        return []
+
+    def _test_stored_xss(self, url):
+        """Stored XSS via a harmless unique marker on feedback/comment-like
+        POST endpoints: submit, then retrieve the collection and apply the
+        same HTML-context analysis. Marker only, never exfiltration.
+        Captcha/moderation rejection simply yields no finding."""
+        marker = XSS_MARKER_PREFIX + secrets.token_hex(4)
+        payload = f"<script>{marker}</script>"
+        body = {field: payload for field in
+                ("comment", "message", "feedback", "text", "review")}
+        body.update({"rating": 5, "UserId": 1})
+        resp = self.requester.post(url, json=body)
+        if not resp or resp.status_code not in (200, 201):
+            return []
+        parsed = urlparse(url)
+        candidates = [url]
+        parent = parsed.path.rstrip("/").rsplit("/", 1)[0]
+        if parent and parent != parsed.path:
+            candidates.append(parsed._replace(path=parent).geturl())
+        for candidate in candidates:
+            got = self.requester.get(candidate)
+            f = self._xss_finding(got, payload, candidate, "POST",
+                                  "comment", stored=True)
+            if f:
+                return [f]
+        return []
 
     def _test_json_search_injection(self, url, params):
         out = []
@@ -547,16 +692,9 @@ class APIScanner:
             marker = XSS_MARKER_PREFIX + secrets.token_hex(4)
             payload = f"<script>{marker}</script>"
             resp = self.requester.post(url, json={field: payload})
-            if resp and payload in (resp.text or ""):
-                f = Finding(type="Cross-Site Scripting", url=url, method="POST", param=field,
-                            payload=payload,
-                            evidence=f"Marker payload in JSON field '{field}' reflected "
-                                     f"verbatim (HTTP {resp.status_code}).",
-                            severity="medium", confidence="strong",
-                            auth_state=self.auth_state,
-                            remediation="Context-encode all user input on output; set a strict CSP.",
-                            scanner="api")
-                enrich(f); out.append(f)
+            f = self._xss_finding(resp, payload, url, "POST", field)
+            if f:
+                out.append(f)
 
             resp = self.requester.post(url, json={field: "'"})
             dbms = self._sql_error(resp.text if resp else "")
@@ -572,20 +710,25 @@ class APIScanner:
                 enrich(f); out.append(f)
                 continue
 
-            resp = self.requester.post(url, json={field: {"$ne": "spyderbaseline"}})
-            if (resp and baseline and resp.status_code == 200
-                    and baseline.status_code == 200
-                    and len(resp.text or "") > len(base_text) + 200):
-                f = Finding(type="NoSQL Injection", url=url, method="POST", param=field,
-                            payload=f"{field}={{'$ne': 'spyderbaseline'}}",
-                            evidence=f"NoSQL operator object in JSON field '{field}' returned "
-                                     f"{len(resp.text)} bytes vs baseline {len(base_text)}; "
-                                     "manual verification required.",
-                            severity="high", confidence="potential",
-                            auth_state=self.auth_state,
-                            remediation="Validate input types; never pass raw user objects as queries.",
-                            scanner="api")
-                enrich(f); out.append(f)
+            for operator in ("$ne", "$gt", "$regex"):
+                probe = {field: {operator: "spyderbaseline" if operator != "$regex" else ".*"}}
+                resp = self.requester.post(url, json=probe)
+                repeat = self.requester.post(url, json=probe)
+                hit, confidence = self._nosql_differential(baseline, resp, repeat)
+                if hit:
+                    f = Finding(type="NoSQL Injection", url=url, method="POST", param=field,
+                                payload=f"{field}={{'{operator}': ...}}",
+                                evidence=f"NoSQL operator object in JSON field '{field}' "
+                                         f"reproducibly returned {len(resp.text)} bytes / "
+                                         f"{_record_count(_json_of(resp))} record(s) vs baseline "
+                                         f"{len(base_text)} bytes / "
+                                         f"{_record_count(_json_of(baseline))} record(s).",
+                                severity="high", confidence=confidence,
+                                auth_state=self.auth_state,
+                                remediation="Validate input types; never pass raw user objects as queries.",
+                                scanner="api")
+                    enrich(f); out.append(f)
+                    break
         return out
 
     # -- GraphQL / mass assignment -------------------------------------------
