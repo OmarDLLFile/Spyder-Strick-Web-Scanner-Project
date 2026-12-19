@@ -6,6 +6,8 @@
 # HTTP 200, records the image digest + Spyder commit, then runs TWO scans:
 #   1. unauthenticated  -> reports/juice-shop-benchmark-<ts>/unauthenticated/
 #   2. authenticated    -> reports/juice-shop-benchmark-<ts>/authenticated/
+# Finally ONE combined report (combined-report.json/html/csv) merges all
+# findings across auth states with attack paths recomputed.
 # For (2) a random lab user is registered and logged in automatically; the
 # generated password and token live only in this process's memory/environment
 # and are never printed, logged or written to a report. If registration or
@@ -214,4 +216,8 @@ fi
 unset AUTH_TOKEN
 
 ls -lh "${OUT_DIR}" "${OUT_DIR}/unauthenticated" 2>/dev/null || true
+# 4) ONE combined report merging unauthenticated + authenticated +
+#    workflow-probe findings (individual reports are kept). Printed last.
+"${PYTHON}" scripts/combined_report.py "${OUT_DIR}" \
+    || echo "[!] Combined report failed; individual reports are kept." >&2
 echo "[+] Done. Juice Shop container will now be stopped."

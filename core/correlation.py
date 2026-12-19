@@ -61,6 +61,141 @@ def _auth_compatible(a: str, b: str) -> bool:
     return a == b or "unknown" in (a, b)
 
 
+def _cross_endpoint_chains(normalised):
+    """Chains whose steps live on different endpoints (combined reports):
+    mass assignment -> BOLA / secret exposure, login SQLi -> secret
+    exposure, BOLA -> excessive data on another endpoint. Same host and
+    compatible auth required; one path per (description, step URLs)."""
+    specs = [
+        ("Mass Assignment", "Broken Object Level Authorization",
+         "Mass-assignment privilege escalation enables access to other users' objects",
+         "Allowlist bindable registration fields, enforce per-object authorization, "
+         "and audit accounts created with elevated roles."),
+        ("Mass Assignment", "Excessive Data Exposure",
+         "Mass-assignment privilege escalation exposes user secrets",
+         "Allowlist bindable registration fields, enforce role-based authorization "
+         "on user collections, and rotate exposed credentials."),
+        ("SQL Injection", "Excessive Data Exposure",
+         "Injection auth bypass combined with secret-key exposure",
+         "Parameterise queries, enforce authorization on user collections, and "
+         "rotate exposed credentials."),
+        ("SQL Injection", "Missing Authentication",
+         "Injection auth bypass plus unauthenticated secret exposure",
+         "Parameterise queries, require authentication everywhere, and rotate "
+         "exposed credentials."),
+        ("Broken Object Level Authorization", "Excessive Data Exposure",
+         "BOLA reaches another endpoint exposing secret keys",
+         "Enforce per-object and role-based authorization; never serialize "
+         "passwords, tokens or secrets."),
+    ]
+    paths, seen = [], set()
+    for type_a, type_b, description, remediation in specs:
+        firsts = [f for f in normalised if canonical_type(f.type) == type_a]
+        seconds = [f for f in normalised if canonical_type(f.type) == type_b]
+        for a in firsts:
+            for b in seconds:
+                if _host(a.url) != _host(b.url):
+                    continue
+                if not _auth_compatible(a.auth_state, b.auth_state):
+                    continue
+                if a.endpoint_template == b.endpoint_template and type_a != "Mass Assignment":
+                    continue  # same-endpoint chain already covers this
+                if b.severity not in ("high", "critical") and a.severity != "critical":
+                    continue  # cross-endpoint chains need a serious second step
+                key = (description, a.url, b.url)
+                if key in seen:
+                    continue
+                seen.add(key)
+                steps = [a, b]
+                paths.append({
+                    "entry_point": a.url,
+                    "endpoint": b.endpoint_template,
+                    "description": description,
+                    "steps": [{"type": canonical_type(s.type), "url": s.url,
+                               "method": s.method, "auth_state": s.auth_state,
+                               "endpoint_template": s.endpoint_template,
+                               "severity": s.severity, "confidence": s.confidence,
+                               "evidence": s.evidence[:300]} for s in steps],
+                    "impact": f"{type_a} / {type_b}",
+                    "max_severity": max((s.severity for s in steps),
+                                        key=lambda s: SEVERITY_WEIGHT.get(s, 0)),
+                    "remediation": remediation,
+                })
+                break  # one proof per entry finding per chain type
+    return paths
+
+
+def dedupe_attack_paths(paths):
+    """Collapse duplicate attack paths into distinct chains.
+
+    Exact duplicates (same canonical step identity: type + endpoint
+    template + method + auth per step) merge first. Remaining paths with
+    the same description and the same step type/method/auth sequence —
+    e.g. one anonymous secret leak chained to three equivalent user
+    collections, or two BOLA objects reaching the same secret endpoint —
+    collapse into ONE path whose steps list every endpoint/URL variant,
+    so summaries never repeat an identical description and the count
+    reflects distinct chains. Paths whose step types genuinely differ
+    stay separate.
+    """
+    exact_seen, exact = set(), []
+    for path in paths or []:
+        key = (path.get("description", ""),
+               tuple((canonical_type(s.get("type", "")),
+                      s.get("endpoint_template", ""), s.get("method", ""),
+                      s.get("auth_state", "")) for s in path.get("steps", [])))
+        if key not in exact_seen:
+            exact_seen.add(key)
+            exact.append(path)
+
+    groups: dict[tuple, list] = {}
+    order: list[tuple] = []
+    for path in exact:
+        steps = path.get("steps", [])
+        key = (path.get("description", ""),
+               tuple((canonical_type(s.get("type", "")), s.get("method", ""),
+                      s.get("auth_state", "")) for s in steps))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(path)
+
+    merged = []
+    for key in order:
+        variants = groups[key]
+        # Primary variant: most severe, then most confident steps.
+        def _strength(p):
+            return (max((SEVERITY_WEIGHT.get(s.get("severity"), 0)
+                         for s in p.get("steps", [])), default=0),
+                    sum(CONFIDENCE_WEIGHT.get(s.get("confidence"), 0)
+                        for s in p.get("steps", [])))
+        primary = dict(max(variants, key=_strength))
+        steps = []
+        for idx, step in enumerate(primary.get("steps", [])):
+            step = dict(step)
+            endpoints, urls = [], []
+            for variant in variants:
+                if idx < len(variant.get("steps", [])):
+                    vstep = variant["steps"][idx]
+                    template = vstep.get("endpoint_template", "")
+                    if template and template not in endpoints:
+                        endpoints.append(template)
+                    if vstep.get("url") and vstep["url"] not in urls:
+                        urls.append(vstep["url"])
+            step["endpoints"] = endpoints
+            step["urls"] = urls
+            steps.append(step)
+        primary["steps"] = steps
+        primary["variant_count"] = len(variants)
+        primary["target_endpoints"] = steps[-1]["endpoints"] if steps else []
+        primary["endpoints"] = sorted({e for s in steps for e in s["endpoints"]})
+        primary["max_severity"] = max(
+            (s.get("severity") for v in variants for s in v.get("steps", [])),
+            key=lambda s: SEVERITY_WEIGHT.get(s, 0), default=primary.get("max_severity"))
+        merged.append(primary)
+    return merged
+
+
 def correlate(findings):
     """Group by endpoint template + method + auth; chain compatible types."""
     normalised = [Finding.from_dict(f) if isinstance(f, dict) else f for f in findings or []]
@@ -180,12 +315,8 @@ def correlate(findings):
                                "tokens or TOTP secrets; rotate exposed credentials.",
             })
 
-    seen, uniq = set(), []
-    for path in attack_paths:
-        key = (path["endpoint"], path["description"],
-               tuple((s["method"], s["auth_state"]) for s in path["steps"]))
-        if key not in seen:
-            seen.add(key)
-            uniq.append(path)
+    attack_paths.extend(_cross_endpoint_chains(normalised))
+
+    uniq = dedupe_attack_paths(attack_paths)
     return {"by_endpoint": {k: [f.to_dict() for f in v] for k, v in by_endpoint.items()},
             "attack_paths": uniq}
