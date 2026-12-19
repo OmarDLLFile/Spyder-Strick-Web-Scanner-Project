@@ -13,8 +13,19 @@ CREATE TABLE IF NOT EXISTS findings(
   url TEXT, method TEXT, param TEXT, payload TEXT, evidence TEXT,
   severity TEXT, cvss REAL, cwe TEXT, owasp TEXT, confidence TEXT,
   remediation TEXT, scanner TEXT, dedup_key TEXT,
+  occurrence_count INTEGER DEFAULT 1, auth_state TEXT DEFAULT 'unknown',
+  context TEXT, occurrences TEXT,
   FOREIGN KEY(scan_id) REFERENCES scans(id));
 """
+
+# Columns added after the first release; migrated in place so existing
+# history databases keep working.
+_ADDED_COLUMNS = {
+    "occurrence_count": "INTEGER DEFAULT 1",
+    "auth_state": "TEXT DEFAULT 'unknown'",
+    "context": "TEXT",
+    "occurrences": "TEXT",
+}
 
 
 class ScanStore:
@@ -23,6 +34,10 @@ class ScanStore:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         self.conn = sqlite3.connect(path)
         self.conn.executescript(SCHEMA)
+        existing = {row[1] for row in self.conn.execute("PRAGMA table_info(findings)")}
+        for column, definition in _ADDED_COLUMNS.items():
+            if column not in existing:
+                self.conn.execute(f"ALTER TABLE findings ADD COLUMN {column} {definition}")
         self.conn.commit()
 
     def save_scan(self, target: str, findings, started_at: str = "") -> int:
@@ -38,9 +53,13 @@ class ScanStore:
         for f in findings:
             self.conn.execute(
                 "INSERT INTO findings(scan_id,type,title,url,method,param,payload,evidence,severity,"
-                "cvss,cwe,owasp,confidence,remediation,scanner,dedup_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "cvss,cwe,owasp,confidence,remediation,scanner,dedup_key,occurrence_count,auth_state,"
+                "context,occurrences) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (scan_id, f.type, f.title, f.url, f.method, f.param, f.payload, f.evidence,
-                 f.severity, f.cvss, f.cwe, f.owasp, f.confidence, f.remediation, f.scanner, f.dedup_key))
+                 f.severity, f.cvss, f.cwe, f.owasp, f.confidence, f.remediation, f.scanner, f.dedup_key,
+                 getattr(f, "occurrence_count", 1), getattr(f, "auth_state", "unknown"),
+                 json.dumps(getattr(f, "context", {}) or {}),
+                 json.dumps(getattr(f, "occurrences", []) or [])))
         self.conn.commit()
         return scan_id
 
