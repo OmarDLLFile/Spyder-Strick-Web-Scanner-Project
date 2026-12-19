@@ -66,6 +66,7 @@ class ReportGenerator:
             "generated_at": datetime.now().isoformat(),
             "target": self.target,
             "total_findings": len(findings),
+            "total_occurrences": sum(f.occurrence_count for f in findings),
             "severity_counts": self.severity_counts(),
             "attack_paths": corr["attack_paths"],
             "ai_analysis": self.ai_analysis,
@@ -82,7 +83,8 @@ class ReportGenerator:
     def generate_csv_report(self, filename=None):
         path = os.path.join(self.report_dir, filename or f"report_{self._stamp()}.csv")
         fields = ["id", "type", "title", "severity", "cvss", "cwe", "owasp", "confidence",
-                  "risk_score", "url", "method", "param", "payload", "evidence", "remediation", "scanner"]
+                  "risk_score", "url", "method", "param", "payload", "evidence", "remediation", "scanner",
+                  "occurrence_count", "endpoint_template", "auth_state", "canonical_type"]
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.DictWriter(fh, fieldnames=fields)
             w.writeheader()
@@ -105,15 +107,27 @@ class ReportGenerator:
         counts = data["severity_counts"]
         rows = ""
         for f in data["findings"]:
+            occurrences = f.get("occurrences") or []
+            occurrence_items = "".join(
+                f'<li>{esc(str(o.get("method", "")))} {esc(str(o.get("url", "")))}'
+                + (f' (param: {esc(str(o.get("param")))})' if o.get("param") else "")
+                + "</li>"
+                for o in occurrences[:20])
+            if len(occurrences) > 20:
+                occurrence_items += f"<li>… and {len(occurrences) - 20} more occurrence(s)</li>"
             rows += (f'<div class="card {esc(f["severity"])}"><h3>{esc(f["title"])}</h3>'
                      f'<p><b>Severity:</b> {esc(f["severity"])} | <b>CVSS≈:</b> {f["cvss"]} | '
                      f'<b>CWE:</b> {esc(str(f["cwe"]))} | <b>OWASP:</b> {esc(str(f["owasp"]))} | '
-                     f'<b>Confidence:</b> {esc(f["confidence"])} | <b>Risk:</b> {f["risk_score"]}</p>'
+                     f'<b>Confidence:</b> {esc(f["confidence"])} | <b>Risk:</b> {f["risk_score"]} | '
+                     f'<b>Occurrences:</b> {f.get("occurrence_count", 1)}</p>'
                      f'<p><b>URL:</b> {esc(f["url"])} <b>Method:</b> {esc(f["method"])} '
-                     f'<b>Param:</b> {esc(str(f["param"]))}</p>'
+                     f'<b>Param:</b> {esc(str(f["param"]))} '
+                     f'<b>Endpoint:</b> {esc(str(f.get("endpoint_template", "")))} '
+                     f'<b>Auth:</b> {esc(str(f.get("auth_state", "unknown")))}</p>'
                      f'<p><b>Payload:</b> <code>{esc(str(f["payload"]))}</code></p>'
                      f'<p><b>Evidence:</b></p><pre>{esc(str(f["evidence"]))}</pre>'
-                     f'<p><b>Remediation:</b> {esc(str(f["remediation"]))}</p></div>')
+                     + (f'<p><b>Occurrence URLs:</b></p><ul>{occurrence_items}</ul>' if occurrence_items else "")
+                     + f'<p><b>Remediation:</b> {esc(str(f["remediation"]))}</p></div>')
         paths = ""
         for ap in data["attack_paths"]:
             steps = " → ".join(esc(s["type"]) for s in ap["steps"])
@@ -131,7 +145,7 @@ pre{{white-space:pre-wrap;word-wrap:break-word}}</style></head><body>
 <h1>Spyder-Strick Security Assessment Report</h1>
 <p><b>Target:</b> {esc(data["target"])} &nbsp; <b>Generated:</b> {esc(data["generated_at"])}</p>
 <h2>Executive Summary</h2>
-<p>Total findings: {data["total_findings"]} — Critical {counts["critical"]}, High {counts["high"]},
+<p>Total unique findings: {data["total_findings"]} ({data.get("total_occurrences", data["total_findings"])} occurrences) — Critical {counts["critical"]}, High {counts["high"]},
 Medium {counts["medium"]}, Low {counts["low"]}, Info {counts["info"]}.
 Attack paths identified: {len(data["attack_paths"])}.</p>
 <h2>Methodology &amp; Scope</h2><p>Authorized crawl + non-destructive dynamic testing
@@ -154,8 +168,10 @@ no authenticated SSO flow testing beyond safe GET probes; AI output is advisory 
 
     def print_summary(self):
         counts = self.severity_counts()
+        findings = self.findings()
         print("\n========== Scan Summary ==========")
-        print(f"Total Findings: {len(self.findings())}")
+        print(f"Total Findings: {len(findings)} unique "
+              f"({sum(f.occurrence_count for f in findings)} occurrences)")
         for k, v in counts.items():
             print(f"{k.upper():8} {v}")
         print("==================================")

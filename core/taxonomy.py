@@ -30,6 +30,8 @@ TAXONOMY = {
     "GraphQL Introspection Enabled": {"cwe": "CWE-200", "owasp": "API8:2023 Security Misconfiguration", "cvss": 5.3, "severity": "medium", "attack": "T1595"},
     "JWT Weakness": {"cwe": "CWE-327", "owasp": "A07:2021 Identification and Authentication Failures", "cvss": 7.5, "severity": "high", "attack": "T1550"},
     "Sensitive Data Exposure": {"cwe": "CWE-200", "owasp": "A02:2021 Cryptographic Failures", "cvss": 6.5, "severity": "medium", "attack": "T1552"},
+    "Sensitive File Exposure": {"cwe": "CWE-538", "owasp": "A05:2021 Security Misconfiguration", "cvss": 7.5, "severity": "high", "attack": "T1552"},
+    "Directory Listing": {"cwe": "CWE-548", "owasp": "A05:2021 Security Misconfiguration", "cvss": 5.3, "severity": "medium", "attack": "T1083"},
     "Insecure Authentication": {"cwe": "CWE-307", "owasp": "A07:2021 Identification and Authentication Failures", "cvss": 7.5, "severity": "high", "attack": "T1110"},
     "Admin Interface Exposed": {"cwe": "CWE-862", "owasp": "A01:2021 Broken Access Control", "cvss": 7.5, "severity": "high", "attack": "T1078"},
     "Cross-Tenant Data Exposure": {"cwe": "CWE-639", "owasp": "A01:2021 Broken Access Control", "cvss": 8.6, "severity": "high", "attack": "T1213"},

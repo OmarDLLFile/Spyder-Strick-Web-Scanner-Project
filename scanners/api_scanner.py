@@ -1,25 +1,147 @@
 """API security: OpenAPI/Swagger parsing, BOLA/IDOR (safe GETs, ID variation),
 missing auth, mass-assignment probe, GraphQL introspection, excessive data
-exposure. Non-destructive: no state-changing requests except a single
-extra-field POST only when --authorize and intensity allows (opt-in via
-`allow_write_probe`); by default write probes are skipped.
+exposure, and injection probes on discovered GET query parameters.
+
+Precision rules (phase 2, from real Juice Shop evidence): sensitive data is
+judged on actual JSON *keys* with non-empty values, never on sensitive words
+appearing inside description text; public-by-design content endpoints
+(challenges, hints, products, memories...) are not "missing authentication"
+just for answering 200. Non-destructive payloads only.
 """
 from __future__ import annotations
-import json, re
-from urllib.parse import urljoin, urlparse
+import json, re, secrets
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 from core.finding import Finding
 from core.taxonomy import enrich
 from scanners.common import redact
+from scanners.sqli_scanner import SQL_ERRORS
 
-SENSITIVE_KEYS = ("password", "ssn", "credit_card", "api_key", "secret", "token", "email", "phone")
+# Normalised key name -> category. Normalisation lowercases, splits
+# camelCase and strips non-alphanumerics, so passwordHash / password_hash /
+# PasswordHash all land on "passwordhash".
+STRONG_KEYS = {
+    "password", "passwordhash", "passwd", "pwd", "passphrase",
+    "token", "accesstoken", "refreshtoken", "authtoken", "idtoken",
+    "secret", "secretkey", "clientsecret", "apikey", "privatekey",
+    "ssn", "socialsecuritynumber", "creditcard", "cardnumber", "cvv",
+    "sessionid", "sessiontoken",
+}
+PII_KEYS = {
+    "email", "emailaddress", "phone", "phonenumber", "mobile",
+    "address", "streetaddress", "dateofbirth", "dob",
+    "firstname", "lastname", "fullname",
+}
+# Keys that merely *mention* a sensitive concept; their values are labels,
+# questions or metadata, not secrets.
+BENIGN_KEYS = {
+    "secretquestion", "securityquestion", "passwordhint", "tokentype",
+    "passwordrepeat", "passwordconfirmation", "secretanswerhint",
+    "tokenexpires", "tokenexpiry", "passwordchanged", "passwordreset",
+    "emailverified", "phoneverified",
+}
+_PLACEHOLDER_VALUES = {"", "null", "none", "undefined", "false", "0",
+                       "********", "xxxx", "redacted", "[redacted]", "n/a"}
+# Endpoints whose content is public by design in typical apps; a 200 there
+# is not an authentication finding without actual sensitive keys.
+PUBLIC_PATH_MARKERS = (
+    "challenge", "hint", "product", "categor", "memor", "feedback",
+    "review", "captcha", "security-question", "securityquestion",
+    "language", "config", "version", "health", "status", "search",
+)
+PRIVATE_PATH_MARKERS = (
+    "user", "admin", "account", "basket", "order", "wallet", "profile",
+    "address", "card", "privacy", "payment", "invoice", "customer",
+    "employee", "salary", "document", "file", "download", "export",
+)
+
+XSS_MARKER_PREFIX = "spyderxss"
+
+
+def _normalise_key(key) -> str:
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(key))
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _meaningful(value) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, (list, dict)):
+        return len(value) > 0
+    text = str(value).strip()
+    return text.lower() not in _PLACEHOLDER_VALUES and len(text) >= 3
+
+
+def sensitive_keys_in_json(data) -> dict:
+    """{"strong": {key: count}, "pii": {key: count}} for actual JSON keys
+    with meaningful values, searched recursively. Words inside string
+    values (descriptions mentioning 'password token secret') never count."""
+    found = {"strong": {}, "pii": {}}
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                norm = _normalise_key(key)
+                if norm not in BENIGN_KEYS and _meaningful(value):
+                    if norm in STRONG_KEYS or norm.endswith(("password", "token", "secret", "apikey")):
+                        found["strong"][str(key)] = found["strong"].get(str(key), 0) + 1
+                    elif norm in PII_KEYS:
+                        found["pii"][str(key)] = found["pii"].get(str(key), 0) + 1
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(data)
+    return found
+
+
+def _json_of(response):
+    if not response or response.status_code != 200:
+        return None
+    try:
+        return response.json()
+    except Exception:
+        return None
+
+
+def _is_empty_payload(data) -> bool:
+    """True for whoami-style empty objects: {}, {"user": {}}, {"data": null}."""
+    if data is None:
+        return True
+    if isinstance(data, dict):
+        return all(_is_empty_payload(v) for v in data.values())
+    if isinstance(data, list):
+        return len(data) == 0 or all(_is_empty_payload(v) for v in data)
+    if isinstance(data, str):
+        return not data.strip()
+    return False
+
+
+def _record_count(data) -> int:
+    if isinstance(data, list):
+        return len(data)
+    if isinstance(data, dict):
+        if _is_empty_payload(data):
+            return 0
+        for value in data.values():
+            if isinstance(value, list):
+                return len(value)
+        return 1
+    return 0
 
 
 class APIScanner:
-    def __init__(self, requester, allow_write_probe: bool = False):
+    def __init__(self, requester, allow_write_probe: bool = False,
+                 auth_state: str = "anonymous"):
         self.requester = requester
         self.allow_write_probe = allow_write_probe
+        # Identity the session runs as; anonymous probes strip the
+        # Authorization header so "missing authentication" is tested for
+        # real even during an authenticated scan.
+        self.auth_state = auth_state or "anonymous"
 
+    # -- spec handling ----------------------------------------------------
     def load_spec(self, url_or_path: str):
         """Load an OpenAPI spec from a URL (in-scope) or a local file."""
         if url_or_path.startswith(("http://", "https://")):
@@ -50,80 +172,423 @@ class APIScanner:
                 out.append({"url": urljoin(base_url, path), "method": method.upper(), "path": path})
         return out
 
+    # -- orchestration ------------------------------------------------------
+    # Well-known login paths on the target, probed even if JS discovery
+    # missed them. Scope guard still applies to every request.
+    WELL_KNOWN_LOGIN_PATHS = ("/rest/user/login", "/api/login", "/api/auth/login", "/login")
+
     def scan_endpoints(self, endpoints, base_url):
         findings = []
+        endpoints = list(endpoints or [])
+        known = {(e["url"], e.get("method", "GET")) for e in endpoints}
+        for path in self.WELL_KNOWN_LOGIN_PATHS:
+            url = urljoin(base_url, path)
+            if (url, "POST") not in known:
+                endpoints.append({"url": url, "method": "POST", "params": []})
+                known.add((url, "POST"))
         for ep in endpoints:
-            url, method = ep["url"], ep.get("method", "GET")
-            if method != "GET":
-                continue
+            url, method = ep["url"], (ep.get("method") or "GET").upper()
+            params = list(ep.get("params") or [])
             try:
-                findings.extend(self._test_missing_auth(url))
-                findings.extend(self._test_bola(url))
-                findings.extend(self._test_excessive_data(url))
+                if method == "GET":
+                    findings.extend(self._test_missing_auth(url))
+                    findings.extend(self._test_excessive_data(url))
+                    findings.extend(self._test_bola(url))
+                    findings.extend(self._test_injection(url, params))
+                elif method == "POST":
+                    findings.extend(self._test_post_injection(url, params))
             except Exception:
                 continue  # one endpoint failing must never kill the scan
         return findings
 
-    def _test_missing_auth(self, url):
-        resp = self.requester.get(url)
-        if resp and resp.status_code == 200:
-            body = resp.text or ""
-            if any(k in body.lower() for k in SENSITIVE_KEYS) and len(body) > 100:
-                f = Finding(type="Missing Authentication", url=url, method="GET",
-                            evidence=f"Unauthenticated GET returned 200 with sensitive-looking keys ({len(body)} bytes).",
-                            severity="high", confidence="strong",
-                            remediation="Require authentication on all API endpoints; return 401 without a valid token.",
-                            scanner="api")
-                enrich(f); return [f]
-        return []
+    def _get_anonymous(self, url):
+        if self.auth_state == "authenticated":
+            try:
+                return self.requester.get(url, headers={"Authorization": None})
+            except TypeError:
+                return self.requester.get(url)
+        return self.requester.get(url)
 
-    def _test_bola(self, url):
-        """Vary a numeric ID in the path; a different user's data (different
-        body, same 200) is a strong IDOR indicator. Only safe GETs."""
-        parsed = urlparse(url)
-        m = re.search(r"/(\d+)(/|$)", parsed.path)
-        if not m:
+    # -- missing authentication / excessive data ---------------------------
+    def _test_missing_auth(self, url):
+        resp = self._get_anonymous(url)
+        data = _json_of(resp)
+        if data is None:
             return []
-        orig_id = m.group(1)
-        other_id = "1" if orig_id != "1" else "2"
-        # Replace only in the path — never in the host (e.g. 127.0.0.1 contains "1").
-        new_path = re.sub(r"/\d+(/|$)", f"/{other_id}\\1", parsed.path, count=1)
-        other_url = parsed._replace(path=new_path).geturl()
-        if other_url == url:
-            return []
-        r1 = self.requester.get(url)
-        r2 = self.requester.get(other_url)
-        if r1 and r2 and r1.status_code == 200 and r2.status_code == 200 and r1.text != r2.text:
-            # Different content for a different ID without auth change.
-            if any(k in (r2.text or "").lower() for k in ("email", "name", "user", "account")):
-                f = Finding(type="Broken Object Level Authorization", url=other_url, method="GET", param="id",
-                            evidence=f"Changing object ID {orig_id} -> {other_id} returned different user-like data (200, "
-                                     f"{len(r2.text)} bytes) with no authorization change.",
-                            severity="high", confidence="strong",
-                            remediation="Enforce per-object authorization: verify the caller owns the requested object.",
-                            scanner="api")
-                enrich(f); return [f]
+        keys = sensitive_keys_in_json(data)
+        path = urlparse(url).path.lower()
+        if keys["strong"]:
+            f = Finding(type="Missing Authentication", url=url, method="GET",
+                        evidence="Unauthenticated GET returned 200 with sensitive JSON keys: "
+                                 f"{', '.join(sorted(keys['strong']))} ({len(resp.text or '')} bytes).",
+                        severity="high", confidence="strong", auth_state="anonymous",
+                        remediation="Require authentication on all API endpoints; return 401 without a valid token.",
+                        scanner="api")
+            enrich(f); return [f]
+        if keys["pii"]:
+            f = Finding(type="Missing Authentication", url=url, method="GET",
+                        evidence="Unauthenticated GET returned 200 with personal-data JSON keys: "
+                                 f"{', '.join(sorted(keys['pii']))} across {_record_count(data)} record(s).",
+                        severity="medium", confidence="strong", auth_state="anonymous",
+                        remediation="Require authentication and per-object authorization for personal data.",
+                        scanner="api")
+            enrich(f); return [f]
+        if any(m in path for m in PUBLIC_PATH_MARKERS):
+            return []  # public-by-design content; a 200 is expected
+        if any(m in path for m in PRIVATE_PATH_MARKERS) and _record_count(data) > 0:
+            f = Finding(type="Missing Authentication", url=url, method="GET",
+                        evidence="Unauthenticated GET on a private-looking endpoint returned 200 "
+                                 f"with {_record_count(data)} record(s) but no sensitive keys; "
+                                 "verify this data is meant to be public.",
+                        severity="low", confidence="potential", auth_state="anonymous",
+                        remediation="Confirm the endpoint is intentionally public; otherwise require authentication.",
+                        scanner="api")
+            enrich(f); return [f]
         return []
 
     def _test_excessive_data(self, url):
         resp = self.requester.get(url)
-        if not resp or resp.status_code != 200:
+        data = _json_of(resp)
+        if data is None:
             return []
-        try:
-            data = resp.json()
-        except Exception:
-            return []
-        flat = json.dumps(data).lower()
-        hits = [k for k in SENSITIVE_KEYS if k in flat]
-        if len(flat) > 5000 and len(hits) >= 3:
+        keys = sensitive_keys_in_json(data)
+        if keys["strong"]:
+            records = _record_count(data)
+            path = urlparse(url).path.lower()
+            admin_collection = any(m in path for m in (
+                "users", "accounts", "customers", "employees",
+                "authentication-details", "admin"))
+            # A low-privilege authenticated identity receiving secret keys
+            # for many records / an admin-like collection is broken access
+            # control, not mere over-exposure. A single own record stays
+            # medium (e.g. saveLoginIp returning the caller's password hash).
+            broken_access = (self.auth_state == "authenticated"
+                             and (records >= 5 or admin_collection))
             f = Finding(type="Excessive Data Exposure", url=url, method="GET",
-                        evidence=f"API response ({len(flat)} chars) exposes sensitive fields: {', '.join(hits)}.",
-                        severity="medium", confidence="potential",
+                        title=("Excessive Data Exposure (Broken Access Control)"
+                               if broken_access else "Excessive Data Exposure"),
+                        evidence="API response contains sensitive JSON keys with values: "
+                                 f"{', '.join(sorted(keys['strong']))} "
+                                 f"({records} record(s), {len(resp.text or '')} bytes)"
+                                 + (f"; a low-privilege authenticated identity received "
+                                    f"secret keys across {records} record(s) from an "
+                                    "admin-like collection." if broken_access else "."),
+                        severity="high" if broken_access else "medium",
+                        confidence="strong", auth_state=self.auth_state,
+                        remediation="Return only the fields the client needs; never serialize "
+                                    "passwords, tokens or secrets. Enforce role-based "
+                                    "authorization on user/admin collections.",
+                        scanner="api")
+            enrich(f)
+            if broken_access:
+                f.severity = "high"  # taxonomy default must not downgrade
+            return [f]
+        if len(keys["pii"]) >= 2 and _record_count(data) >= 5:
+            f = Finding(type="Excessive Data Exposure", url=url, method="GET",
+                        evidence="API response exposes personal-data keys "
+                                 f"{', '.join(sorted(keys['pii']))} across {_record_count(data)} records.",
+                        severity="low", confidence="potential", auth_state=self.auth_state,
                         remediation="Return only the fields the client needs; use DTOs / field filtering.",
                         scanner="api")
             enrich(f); return [f]
         return []
 
+    # -- BOLA ----------------------------------------------------------------
+    def _test_bola(self, url):
+        """Vary an object ID (numeric segment or {id} template); different
+        object data under the same identity is a BOLA indicator. Safe GETs."""
+        parsed = urlparse(url)
+        template = "{id}" in parsed.path or "{Id}" in parsed.path
+        m = re.search(r"/(\d+)(/|$)", parsed.path)
+        if template:
+            first = re.sub(r"\{[iI]d\}", "1", parsed.path, count=1)
+            second = re.sub(r"\{[iI]d\}", "2", parsed.path, count=1)
+            orig_id, other_id = "1", "2"
+        elif m:
+            orig_id = m.group(1)
+            other_id = "1" if orig_id != "1" else "2"
+            first = parsed.path
+            second = re.sub(r"/\d+(/|$)", f"/{other_id}\\1", parsed.path, count=1)
+        else:
+            return []
+        url_a = parsed._replace(path=first).geturl()
+        url_b = parsed._replace(path=second).geturl()
+        if url_a == url_b:
+            return []
+        r1 = self.requester.get(url_a)
+        r2 = self.requester.get(url_b)
+        if not (r1 and r2 and r1.status_code == 200 and r2.status_code == 200
+                and (r1.text or "") != (r2.text or "")):
+            return []
+        data_b = _json_of(r2)
+        keys = sensitive_keys_in_json(data_b) if data_b is not None else {"strong": {}, "pii": {}}
+        user_like = bool(keys["strong"] or keys["pii"]) or bool(
+            re.search(r'"(user|userid|owner|account|basket|order|email)"\s*:', r2.text or "", re.I))
+        if not user_like and self.auth_state != "authenticated":
+            return []  # different public objects are normal when anonymous
+        f = Finding(type="Broken Object Level Authorization", url=url_b, method="GET", param="id",
+                    evidence=f"Changing object ID {orig_id} -> {other_id} returned different "
+                             f"{'user-like ' if user_like else ''}data (200, {len(r2.text or '')} bytes) "
+                             f"as {self.auth_state} with no authorization change.",
+                    severity="high" if user_like else "medium",
+                    confidence="strong" if user_like else "potential",
+                    auth_state=self.auth_state,
+                    remediation="Enforce per-object authorization: verify the caller owns the requested object.",
+                    scanner="api")
+        enrich(f); return [f]
+
+    # -- injection probes on discovered GET parameters -----------------------
+    @staticmethod
+    def _param_url(url, param, value):
+        parsed = urlparse(url)
+        pairs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != param]
+        pairs.append((param, value))
+        return urlunparse(parsed._replace(query=urlencode(pairs)))
+
+    @staticmethod
+    def _sql_error(text):
+        lowered = (text or "").lower()
+        if re.search(r"sqlite[_ ]error|sql syntax|syntax error.*sql|unrecognized token", lowered):
+            return "SQLite/SQL"
+        for dbms, patterns in SQL_ERRORS.items():
+            for pattern in patterns:
+                if re.search(pattern, lowered):
+                    return dbms
+        return None
+
+    def _test_injection(self, url, params):
+        parsed = urlparse(url)
+        names = list(dict.fromkeys(
+            list(params or []) + [k for k, _ in parse_qsl(parsed.query, keep_blank_values=True)]))
+        # Template placeholders are path params, not query params.
+        names = [n for n in names if n and "{" not in n][:5]
+        findings = []
+        for param in names:
+            try:
+                findings.extend(self._inject_param(url, param))
+            except Exception:
+                continue
+        return findings
+
+    def _inject_param(self, url, param):
+        out = []
+        baseline = self.requester.get(self._param_url(url, param, "spyderbaseline"))
+        base_text = (baseline.text or "") if baseline else ""
+
+        # Reflected XSS: unique marker inside markup must come back verbatim.
+        marker = XSS_MARKER_PREFIX + secrets.token_hex(4)
+        payload = f"<script>{marker}</script>"
+        resp = self.requester.get(self._param_url(url, param, payload))
+        if resp and payload in (resp.text or ""):
+            f = Finding(type="Cross-Site Scripting", url=url, method="GET", param=param,
+                        payload=payload,
+                        evidence=f"Marker payload reflected verbatim in response (HTTP {resp.status_code}).",
+                        severity="medium", confidence="strong", auth_state=self.auth_state,
+                        remediation="Context-encode all user input on output; set a strict CSP.",
+                        scanner="api")
+            enrich(f); out.append(f)
+
+        # SQLi error-based: DB error that the baseline does not produce.
+        for payload in ("'", "' OR '1'='1"):
+            resp = self.requester.get(self._param_url(url, param, payload))
+            dbms = self._sql_error(resp.text if resp else "")
+            if dbms and not self._sql_error(base_text):
+                f = Finding(type="SQL Injection", url=url, method="GET", param=param,
+                            payload=payload,
+                            evidence=f"Database error ({dbms}) triggered by quote payload; "
+                                     f"baseline response has no such error (HTTP {resp.status_code}).",
+                            severity="high", confidence="strong", auth_state=self.auth_state,
+                            remediation="Use parameterised queries / prepared statements everywhere.",
+                            scanner="api")
+                enrich(f); out.append(f)
+                break
+        else:
+            # Boolean pair: true condition returns materially more than false,
+            # and repeating the true condition reproduces it (not dynamic noise).
+            r_true = self.requester.get(self._param_url(url, param, "spyder' OR '1'='1"))
+            r_false = self.requester.get(self._param_url(url, param, "spyder' OR '1'='2"))
+            if (r_true and r_false and r_true.status_code == 200 and r_false.status_code == 200
+                    and len(r_true.text or "") > len(r_false.text or "") + 200
+                    and not self._sql_error(r_true.text)):
+                r_true2 = self.requester.get(self._param_url(url, param, "spyder' OR '1'='1"))
+                if r_true2 and (r_true2.text or "") == (r_true.text or ""):
+                    f = Finding(type="SQL Injection", url=url, method="GET", param=param,
+                                payload="spyder' OR '1'='1 vs spyder' OR '1'='2",
+                                evidence=f"Boolean pair differs reproducibly: true {len(r_true.text)} bytes "
+                                         f"vs false {len(r_false.text)} bytes; repeat true matches.",
+                                severity="high", confidence="strong", auth_state=self.auth_state,
+                                remediation="Use parameterised queries / prepared statements everywhere.",
+                                scanner="api")
+                    enrich(f); out.append(f)
+
+        # NoSQL operator: param[$ne]= must return materially more than a
+        # nonsense baseline value to count, and only as potential.
+        parsed = urlparse(url)
+        pairs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != param]
+        pairs.append((f"{param}[$ne]", "spyderbaseline"))
+        nosql_url = urlunparse(parsed._replace(query=urlencode(pairs)))
+        resp = self.requester.get(nosql_url)
+        if (resp and baseline and resp.status_code == 200 and baseline.status_code == 200
+                and len(resp.text or "") > len(base_text) + 200):
+            f = Finding(type="NoSQL Injection", url=url, method="GET", param=param,
+                        payload=f"{param}[$ne]=spyderbaseline",
+                        evidence=f"Operator query returned {len(resp.text)} bytes vs baseline "
+                                 f"{len(base_text)} bytes; manual verification required.",
+                        severity="high", confidence="potential", auth_state=self.auth_state,
+                        remediation="Use typed/parameterised queries; never pass raw user input as a query object.",
+                        scanner="api")
+            enrich(f); out.append(f)
+        return out
+
+    # -- POST / JSON injection probes -----------------------------------------
+    def _post_anonymous(self, url, payload):
+        """POST without the scan identity, so login probes test anonymity.
+        Returned tokens are inspected for field presence only, never logged."""
+        try:
+            return self.requester.post(url, json=payload,
+                                       headers={"Authorization": None})
+        except TypeError:
+            return self.requester.post(url, json=payload)
+
+    @staticmethod
+    def _auth_token_fields(data) -> list:
+        """Names of token-bearing fields in a JSON response (values ignored)."""
+        names = []
+
+        def walk(node, prefix=""):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    norm = _normalise_key(key)
+                    if norm in ("token", "accesstoken", "authtoken", "idtoken",
+                                "authentication") and _meaningful(value):
+                        names.append(f"{prefix}{key}")
+                    walk(value, prefix=f"{prefix}{key}.")
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item, prefix)
+
+        walk(data)
+        return names
+
+    def _test_post_injection(self, url, params):
+        path = urlparse(url).path.lower()
+        login_like = any(m in path for m in ("login", "signin", "sign-in", "/auth"))
+        search_like = any(m in path for m in ("search", "query", "filter", "lookup"))
+        if login_like:
+            return self._test_login_injection(url)
+        if search_like or params:
+            return self._test_json_search_injection(url, params)
+        return []
+
+    def _test_login_injection(self, url):
+        out = []
+        baseline = self._post_anonymous(url, {
+            "email": "spyder-nonexistent@example.local",
+            "username": "spyder-nonexistent",
+            "password": "spyder-wrong-password",
+        })
+        base_data = _json_of(baseline) if baseline and baseline.status_code == 200 else None
+        base_tokens = self._auth_token_fields(base_data) if base_data else []
+        base_error = self._sql_error(baseline.text if baseline else "")
+        payloads = [
+            ("email", "' OR 1=1--"),
+            ("email", "' OR '1'='1'--"),
+            ("username", "' OR 1=1--"),
+            ("email", "admin'--"),
+        ]
+        for field, value in payloads:
+            body = {"email": "spyder@example.local", "username": "spyder",
+                    "password": "spyder-wrong-password"}
+            body[field] = value
+            resp = self._post_anonymous(url, body)
+            if not resp:
+                continue
+            data = None
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
+            tokens = self._auth_token_fields(data) if data else []
+            if resp.status_code == 200 and tokens and not base_tokens:
+                f = Finding(type="SQL Injection", url=url, method="POST", param=field,
+                            payload=f"{field}={value}",
+                            evidence="Login SQLi payload returned an authentication "
+                                     f"object (HTTP 200, token field(s): {', '.join(tokens)}); "
+                                     "wrong-credential baseline returned no token. "
+                                     "Token value not recorded.",
+                            severity="critical", confidence="confirmed",
+                            auth_state="anonymous",
+                            remediation="Use parameterised queries for credential lookup; "
+                                        "never concatenate login input into SQL.",
+                            scanner="api")
+                enrich(f); f.severity = "critical"; out.append(f)
+                break
+            dbms = self._sql_error(resp.text or "")
+            if dbms and not base_error:
+                f = Finding(type="SQL Injection", url=url, method="POST", param=field,
+                            payload=f"{field}={value}",
+                            evidence=f"Database error ({dbms}) triggered by login payload; "
+                                     f"baseline has no such error (HTTP {resp.status_code}).",
+                            severity="high", confidence="strong", auth_state="anonymous",
+                            remediation="Use parameterised queries for credential lookup.",
+                            scanner="api")
+                enrich(f); out.append(f)
+                break
+        return out
+
+    def _test_json_search_injection(self, url, params):
+        out = []
+        fields = [p for p in (params or []) if p and "{" not in p][:3] or ["q", "query", "search"]
+        for field in fields:
+            baseline = self.requester.post(url, json={field: "spyderbaseline"})
+            base_text = (baseline.text or "") if baseline else ""
+            base_error = self._sql_error(base_text)
+
+            marker = XSS_MARKER_PREFIX + secrets.token_hex(4)
+            payload = f"<script>{marker}</script>"
+            resp = self.requester.post(url, json={field: payload})
+            if resp and payload in (resp.text or ""):
+                f = Finding(type="Cross-Site Scripting", url=url, method="POST", param=field,
+                            payload=payload,
+                            evidence=f"Marker payload in JSON field '{field}' reflected "
+                                     f"verbatim (HTTP {resp.status_code}).",
+                            severity="medium", confidence="strong",
+                            auth_state=self.auth_state,
+                            remediation="Context-encode all user input on output; set a strict CSP.",
+                            scanner="api")
+                enrich(f); out.append(f)
+
+            resp = self.requester.post(url, json={field: "'"})
+            dbms = self._sql_error(resp.text if resp else "")
+            if dbms and not base_error:
+                f = Finding(type="SQL Injection", url=url, method="POST", param=field,
+                            payload=f"{field}='",
+                            evidence=f"Database error ({dbms}) triggered via JSON field "
+                                     f"'{field}'; baseline clean (HTTP {resp.status_code}).",
+                            severity="high", confidence="strong",
+                            auth_state=self.auth_state,
+                            remediation="Use parameterised queries / prepared statements everywhere.",
+                            scanner="api")
+                enrich(f); out.append(f)
+                continue
+
+            resp = self.requester.post(url, json={field: {"$ne": "spyderbaseline"}})
+            if (resp and baseline and resp.status_code == 200
+                    and baseline.status_code == 200
+                    and len(resp.text or "") > len(base_text) + 200):
+                f = Finding(type="NoSQL Injection", url=url, method="POST", param=field,
+                            payload=f"{field}={{'$ne': 'spyderbaseline'}}",
+                            evidence=f"NoSQL operator object in JSON field '{field}' returned "
+                                     f"{len(resp.text)} bytes vs baseline {len(base_text)}; "
+                                     "manual verification required.",
+                            severity="high", confidence="potential",
+                            auth_state=self.auth_state,
+                            remediation="Validate input types; never pass raw user objects as queries.",
+                            scanner="api")
+                enrich(f); out.append(f)
+        return out
+
+    # -- GraphQL / mass assignment -------------------------------------------
     def scan_graphql(self, endpoint_url):
         """Introspection query — only if a GraphQL endpoint was discovered."""
         query = {"query": "{ __schema { types { name } } }"}

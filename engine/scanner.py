@@ -22,6 +22,7 @@ from ai.engine import AIEngine, AIConfig
 from scanners.advanced_scanner import AdvancedScanner
 from scanners.api_scanner import APIScanner
 from scanners.enterprise_scanner import EnterpriseScanner
+from scanners.exposure_scanner import ExposureScanner
 from scanners.headers_scanner import HeaderScanner
 from scanners.redirect_scanner import OpenRedirectScanner
 from scanners.sqli_scanner import SQLiScanner
@@ -66,6 +67,13 @@ class ScanEngine:
             sast = SASTScanner().scan_path(self.config.sast_path)
             print(f"[+] SAST: {len(sast)} findings in {self.config.sast_path}")
             findings.extend(sast)
+        # Record the identity the scan ran as, so dedupe/correlation do not
+        # merge anonymous and authenticated sightings of the same issue.
+        scan_auth_state = "authenticated" if (self.config.auth or self.config.cookies) else "anonymous"
+        for finding in findings:
+            if getattr(finding, "auth_state", "unknown") == "unknown":
+                finding.auth_state = scan_auth_state
+                finding.__post_init__()
         findings = dedupe(findings)
         for f in findings:
             enrich(f)
@@ -103,6 +111,7 @@ class ScanEngine:
         adv = AdvancedScanner(self.requester)
         sqli, xss = SQLiScanner(self.requester, self.config.payload_limit), XSS_Scanner(self.requester)
         trav, redir = DirectoryTraversalScanner(self.requester), OpenRedirectScanner(self.requester)
+        exposure = ExposureScanner(self.requester)
 
         def scan_one(url):
             if not self._should_scan(url):
@@ -122,6 +131,7 @@ class ScanEngine:
                 out.extend(header_scanner.scan_findings(url, resp))
                 out.extend(header_scanner.scan_cookies(url, resp))
                 out.extend(header_scanner.scan_cors(url))
+                out.extend(exposure.scan_url(url, resp))
                 out.extend(adv.scan_sensitive_data(url, resp))
                 out.extend(adv.scan_jwt(url, resp))
                 out.extend(trav.scan_url(url))
@@ -163,7 +173,9 @@ class ScanEngine:
 
     def _scan_apis(self, crawl):
         findings = []
-        api = APIScanner(self.requester)
+        api = APIScanner(self.requester,
+                         auth_state="authenticated" if (self.config.auth or self.config.cookies)
+                         else "anonymous")
         spec_endpoints = []
         if self.config.openapi:
             spec = api.load_spec(self.config.openapi)
@@ -172,9 +184,18 @@ class ScanEngine:
         else:
             for spec in crawl.api_specs:
                 spec_endpoints.extend(api.endpoints_from_spec(spec["spec"], self.config.target_url))
+        known = {(e["url"], e.get("method", "GET")) for e in spec_endpoints}
+        # Endpoints discovered in JS bundles keep their real HTTP method.
+        for detail in getattr(crawl, "endpoint_details", []) or []:
+            key = (detail["url"], detail.get("method", "GET"))
+            if key not in known and self.scope.is_allowed(detail["url"]):
+                spec_endpoints.append({"url": detail["url"], "method": detail.get("method", "GET"),
+                                       "params": detail.get("params", [])})
+                known.add(key)
         for ep in crawl.endpoints:
-            if ep not in [e["url"] for e in spec_endpoints]:
+            if (ep, "GET") not in known and self.scope.is_allowed(ep):
                 spec_endpoints.append({"url": ep, "method": "GET"})
+                known.add((ep, "GET"))
         if spec_endpoints:
             print(f"[+] API scan: {len(spec_endpoints)} endpoints")
             findings.extend(api.scan_endpoints(spec_endpoints, self.config.target_url))
@@ -187,6 +208,7 @@ class ScanEngine:
         findings = []
         findings.extend(ent.scan_sso_discovery(self.config.target_url))
         findings.extend(ent.scan_admin_exposure(self.config.target_url))
+        findings.extend(ExposureScanner(self.requester).scan_common_paths(self.config.target_url))
         for url in crawl.urls:
             if parse_qs(urlparse(url).query):
                 findings.extend(ent.scan_cross_tenant(url))

@@ -1,10 +1,19 @@
-"""Vulnerability correlation + risk scoring + attack-path construction."""
+"""Vulnerability correlation + risk scoring + attack-path construction.
+
+Correlation is context-aware: findings only chain when they share a host,
+endpoint template (object IDs normalised), HTTP method and auth state.
+Site-wide configuration findings (missing headers, CORS, rate limiting) are
+the exception — they apply to every endpoint on their host, so they can
+amplify an endpoint finding on the same host under the same auth state.
+Synonym type names are canonicalised first, so e.g. "IDOR" chains as
+Broken Object Level Authorization.
+"""
 from __future__ import annotations
 from collections import defaultdict
 from urllib.parse import urlparse
 
-from core.finding import Finding
-from core.taxonomy import lookup
+from core.finding import Finding, canonical_type
+from core.taxonomy import lookup  # noqa: F401  (kept for backwards-compatible imports)
 
 CONFIDENCE_WEIGHT = {"confirmed": 1.0, "strong": 0.8, "potential": 0.5, "informational": 0.2}
 SEVERITY_WEIGHT = {"critical": 10.0, "high": 7.5, "medium": 5.0, "low": 2.5, "info": 0.5}
@@ -18,7 +27,7 @@ def risk_score(f: Finding) -> float:
     return round(min(10.0, max(0.0, score)), 1)
 
 
-# Chains the correlator recognises (ordered type sequences).
+# Chains the correlator recognises (ordered canonical type sequences).
 CHAINS = [
     (["Missing Authentication", "Broken Object Level Authorization", "Excessive Data Exposure"],
      "Unauthenticated IDOR leading to data exposure"),
@@ -38,37 +47,145 @@ CHAINS = [
      "SSRF can reach internal services and leak data"),
     (["JWT Weakness", "Broken Object Level Authorization"],
      "Weak JWT validation enables forged identities and IDOR"),
+    (["Directory Listing", "Sensitive File Exposure"],
+     "Directory listing exposes sensitive files for download"),
 ]
 
 
+def _host(url: str) -> str:
+    parsed = urlparse(url or "")
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}" if parsed.netloc else ""
+
+
+def _auth_compatible(a: str, b: str) -> bool:
+    return a == b or "unknown" in (a, b)
+
+
 def correlate(findings):
-    """Group by endpoint; detect attack paths where types chain on the same host/path."""
-    by_endpoint = defaultdict(list)
-    for f in findings:
-        by_endpoint[urlparse(f.url).path or "/"].append(f)
+    """Group by endpoint template + method + auth; chain compatible types."""
+    normalised = [Finding.from_dict(f) if isinstance(f, dict) else f for f in findings or []]
+
+    by_endpoint: dict[str, list] = defaultdict(list)
+    seen_in_endpoint: dict[str, set] = defaultdict(set)
+    groups: dict[tuple, list] = defaultdict(list)       # (host, template, method, auth)
+    site_wide: dict[str, list] = defaultdict(list)      # host -> findings
+
+    for finding in normalised:
+        template = finding.endpoint_template
+        if finding.id not in seen_in_endpoint[template]:
+            seen_in_endpoint[template].add(finding.id)
+            by_endpoint[template].append(finding)
+        if finding.is_site_wide:
+            site_wide[_host(finding.url)].append(finding)
+        else:
+            groups[(_host(finding.url), template, finding.method, finding.auth_state)].append(finding)
+
     attack_paths = []
-    for path, group in by_endpoint.items():
-        types = [f.type for f in group]
+    for (host, template, method, auth_state), group in groups.items():
+        # Site-wide findings on this host amplify endpoint findings, but only
+        # under a compatible auth state.
+        pool = list(group) + [f for f in site_wide.get(host, [])
+                              if _auth_compatible(f.auth_state, auth_state)]
+        by_type: dict[str, Finding] = {}
+        for finding in pool:
+            by_type.setdefault(canonical_type(finding.type), finding)
         for chain, description in CHAINS:
-            if all(t in types for t in chain):
-                steps = [next(f for f in group if f.type == t) for t in chain]
-                attack_paths.append({
-                    "entry_point": steps[0].url,
-                    "endpoint": path,
-                    "description": description,
-                    "steps": [{"type": s.type, "url": s.url, "severity": s.severity,
-                               "confidence": s.confidence, "evidence": s.evidence[:300]} for s in steps],
-                    "impact": " / ".join(s.type for s in steps),
-                    "max_severity": max((s.severity for s in steps),
-                                        key=lambda s: SEVERITY_WEIGHT.get(s, 0)),
-                    "remediation": steps[-1].remediation or "Fix each step in the chain, starting with the entry point.",
-                })
-    # de-duplicate identical chains on the same endpoint
+            if not all(step in by_type for step in chain):
+                continue
+            steps = [by_type[step] for step in chain]
+            # Context compatibility: one auth state (unknown = unspecified)
+            # across the whole chain.
+            auth_states = {s.auth_state for s in steps if s.auth_state != "unknown"}
+            if len(auth_states) > 1:
+                continue
+            attack_paths.append({
+                "entry_point": steps[0].url,
+                "endpoint": template,
+                "description": description,
+                "steps": [{"type": canonical_type(s.type), "url": s.url,
+                           "method": s.method, "auth_state": s.auth_state,
+                           "endpoint_template": s.endpoint_template,
+                           "severity": s.severity, "confidence": s.confidence,
+                           "evidence": s.evidence[:300]} for s in steps],
+                "impact": " / ".join(canonical_type(s.type) for s in steps),
+                "max_severity": max((s.severity for s in steps),
+                                    key=lambda s: SEVERITY_WEIGHT.get(s, 0)),
+                "remediation": steps[-1].remediation or "Fix each step in the chain, starting with the entry point.",
+            })
+
+    # Directory listing -> sensitive file beneath it: templates differ by
+    # design (/ftp vs /ftp/incident-support.kdbx), so chain on parent path
+    # with the same host, method and compatible auth state.
+    listings = [f for f in normalised if canonical_type(f.type) == "Directory Listing"]
+    sensitive = [f for f in normalised if canonical_type(f.type) == "Sensitive File Exposure"]
+    for listing in listings:
+        for exposed in sensitive:
+            if _host(listing.url) != _host(exposed.url):
+                continue
+            if listing.method != exposed.method:
+                continue
+            if not _auth_compatible(listing.auth_state, exposed.auth_state):
+                continue
+            parent = listing.endpoint_template.rstrip("/")
+            if not exposed.endpoint_template.startswith(parent + "/"):
+                continue
+            steps = [listing, exposed]
+            attack_paths.append({
+                "entry_point": listing.url,
+                "endpoint": parent or "/",
+                "description": "Directory listing exposes sensitive files for download",
+                "steps": [{"type": canonical_type(s.type), "url": s.url,
+                           "method": s.method, "auth_state": s.auth_state,
+                           "endpoint_template": s.endpoint_template,
+                           "severity": s.severity, "confidence": s.confidence,
+                           "evidence": s.evidence[:300]} for s in steps],
+                "impact": "Directory Listing / Sensitive File Exposure",
+                "max_severity": max((s.severity for s in steps),
+                                    key=lambda s: SEVERITY_WEIGHT.get(s, 0)),
+                "remediation": exposed.remediation or "Disable directory listing and remove sensitive files from the web root.",
+            })
+
+    # Credential/token disclosure path (phase 3, real Juice Shop shape):
+    # anonymous missing-auth endpoint leaking secret keys + a low-privilege
+    # authenticated identity receiving secret keys from a user collection.
+    # Auth states differ by design here — that is the chain.
+    missing_auth = [f for f in normalised
+                    if canonical_type(f.type) == "Missing Authentication"
+                    and f.auth_state == "anonymous"
+                    and f.severity in ("high", "critical")]
+    excessive = [f for f in normalised
+                 if canonical_type(f.type) == "Excessive Data Exposure"
+                 and f.auth_state == "authenticated"
+                 and f.severity in ("high", "critical")]
+    for anon in missing_auth:
+        for authd in excessive:
+            if _host(anon.url) != _host(authd.url):
+                continue
+            steps = [anon, authd]
+            attack_paths.append({
+                "entry_point": anon.url,
+                "endpoint": authd.endpoint_template,
+                "description": "Credential/token disclosure: anonymous secret-key "
+                               "exposure plus low-privilege access to user secrets",
+                "steps": [{"type": canonical_type(s.type), "url": s.url,
+                           "method": s.method, "auth_state": s.auth_state,
+                           "endpoint_template": s.endpoint_template,
+                           "severity": s.severity, "confidence": s.confidence,
+                           "evidence": s.evidence[:300]} for s in steps],
+                "impact": "Missing Authentication / Excessive Data Exposure",
+                "max_severity": max((s.severity for s in steps),
+                                    key=lambda s: SEVERITY_WEIGHT.get(s, 0)),
+                "remediation": "Require authentication, enforce role-based authorization "
+                               "on user collections, and never serialize passwords, "
+                               "tokens or TOTP secrets; rotate exposed credentials.",
+            })
+
     seen, uniq = set(), []
-    for ap in attack_paths:
-        key = (ap["endpoint"], ap["description"])
+    for path in attack_paths:
+        key = (path["endpoint"], path["description"],
+               tuple((s["method"], s["auth_state"]) for s in path["steps"]))
         if key not in seen:
             seen.add(key)
-            uniq.append(ap)
+            uniq.append(path)
     return {"by_endpoint": {k: [f.to_dict() for f in v] for k, v in by_endpoint.items()},
             "attack_paths": uniq}
