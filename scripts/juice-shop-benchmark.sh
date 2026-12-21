@@ -215,6 +215,15 @@ else
 fi
 unset AUTH_TOKEN
 
+# 3b) DOM XSS probe: real headless browser (selenium), execution-flag
+#     proof only. Skips cleanly with a recorded reason when no
+#     Chrome/Chromium + chromedriver is available; never downloads a
+#     driver silently and never fails the benchmark.
+echo "[+] DOM XSS probe (headless browser) ..."
+"${PYTHON}" scripts/dom_xss_probe.py \
+    "${TARGET}" "${OUT_DIR}/dom-xss-probe.json" "${OUT_DIR}" \
+    || echo "[!] DOM XSS probe failed; scan results are kept." >&2
+
 ls -lh "${OUT_DIR}" "${OUT_DIR}/unauthenticated" 2>/dev/null || true
 # 4) ONE combined report merging unauthenticated + authenticated +
 #    workflow-probe findings (individual reports are kept). Printed last.

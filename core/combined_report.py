@@ -20,9 +20,10 @@ from core.taxonomy import enrich
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 LIMITATIONS = [
-    "Static JS analysis only: no headless-browser execution, so DOM XSS and "
-    "runtime-constructed routes are not proven; JSON-only reflection is "
-    "reported as potential, never strong.",
+    "DOM XSS is proven only when the headless-browser probe ran and "
+    "observed payload execution (see coverage); if it was skipped, DOM "
+    "XSS and runtime-constructed routes remain unproven. JSON-only or "
+    "DOM reflection without execution is potential, never strong.",
     "Stored-XSS probes use a harmless marker on feedback/comment-like "
     "endpoints only and may be blocked by captchas or moderation.",
     "NoSQL/SQLi probes are generic and non-destructive; a clean result does "
