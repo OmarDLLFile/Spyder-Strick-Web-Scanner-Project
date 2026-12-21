@@ -73,6 +73,14 @@ def main(argv):
             "probes_run": len(probe_notes),
             "findings": len(probes.get("findings", [])),
         }
+    dom_path = os.path.join(out_dir, "dom-xss-probe.json")
+    if os.path.exists(dom_path):
+        with open(dom_path, encoding="utf-8") as fh:
+            dom = json.load(fh)
+        target = target or dom.get("target", "")
+        sources.append(("dom-xss-probe", dom.get("findings", [])))
+        probe_notes = probe_notes + dom.get("notes", [])
+        coverage["dom-xss-probe"] = dom.get("coverage", {})
     if not sources:
         print(f"[!] No scan reports found under {out_dir}", file=sys.stderr)
         return 1
